@@ -33,11 +33,12 @@ const FONT =
 
 const TRAIL_MS = 1300; // how long a point of the trail lives
 const IDLE_MS = 2200; // no pointer movement for this long starts the wave
-const SWEEP_MS = 3600; // one wave sweep across the hero
-const SWEEP_GAP_MS = 900; // pause between sweeps
+const SWEEP_MS = 4600; // one wave sweep across the hero
+const WAVE_TRAIL_MS = 2600; // the wave lingers longer than the pointer trail
+const SWEEP_GAP_MS = 1100; // pause between sweeps
 const MASK_MIN = 0.035;
 
-type Point = { x: number; y: number; t: number; brk: boolean };
+type Point = { x: number; y: number; t: number; brk: boolean; w: number; life: number };
 
 export function HeroAsciiLens() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -180,17 +181,23 @@ export function HeroAsciiLens() {
       const n = Math.floor(elapsed / period);
       const t = (elapsed % period) / SWEEP_MS;
       if (t > 1) return null; // resting between sweeps
-      const pad = brush;
+      const pad = waveWidth() / 2;
       const x = -pad + t * (width + pad * 2);
-      const mid = height * (n % 2 === 0 ? 0.42 : 0.55);
-      const amp = height * 0.16;
+      const mid = height * (n % 2 === 0 ? 0.45 : 0.55);
+      const amp = height * 0.24;
       const y = mid + Math.sin(t * Math.PI * 2.4 + n * 1.7) * amp;
       return { x, y, first: t < 0.02 };
+    }
+
+    // The idle wave is a broad band, about half the hero tall
+    function waveWidth() {
+      return Math.max(brush * 2.5, Math.min(height * 0.55, width * 0.9));
     }
 
     function step(now: number, dt: number) {
       const idle = !reduced && now - lastMove > IDLE_MS;
       let tracking = hasTarget;
+      let sweeping = false;
 
       if (idle) {
         if (sweepStart < 0) sweepStart = now;
@@ -205,6 +212,7 @@ export function HeroAsciiLens() {
           targetX = s.x;
           targetY = s.y;
           tracking = true;
+          sweeping = true;
           hasTarget = false;
         } else {
           tracking = false;
@@ -231,12 +239,19 @@ export function HeroAsciiLens() {
 
         const lastPt = trail[trail.length - 1];
         if (jump || !lastPt || Math.hypot(fx - lastPt.x, fy - lastPt.y) > 2) {
-          trail.push({ x: fx, y: fy, t: now, brk: jump });
+          trail.push({
+            x: fx,
+            y: fy,
+            t: now,
+            brk: jump,
+            w: sweeping ? waveWidth() : brush,
+            life: sweeping ? WAVE_TRAIL_MS : TRAIL_MS,
+          });
           jump = false;
         }
       }
 
-      while (trail.length && now - trail[0].t > TRAIL_MS) trail.shift();
+      while (trail.length && now - trail[0].t > trail[0].life) trail.shift();
       if (trail.length) trail[0].brk = true;
 
       const moving = tracking && Math.hypot(vx, vy) > 0.05;
@@ -261,10 +276,10 @@ export function HeroAsciiLens() {
       m.lineJoin = "round";
       for (let i = 0; i < trail.length; i++) {
         const p = trail[i];
-        const life = 1 - (now - p.t) / TRAIL_MS;
+        const life = 1 - (now - p.t) / p.life;
         if (life <= 0) continue;
         const eased = life * life * (3 - 2 * life);
-        const w = brush * (0.35 + 0.65 * Math.sqrt(life));
+        const w = p.w * (0.35 + 0.65 * Math.sqrt(life));
         const g = Math.round(255 * eased);
         m.strokeStyle = m.fillStyle = `rgb(${g},${g},${g})`;
         if (p.brk || i === 0) {
