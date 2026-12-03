@@ -9,10 +9,16 @@ import { useEffect, useRef } from "react";
  * through as ASCII, sampled from the hero <img> with the same object-cover crop
  * so the characters line up with the picture underneath.
  *
- * Every grid cell has a "heat" value. The pointer paints heat along its path
- * and the heat cools down over time, so the ASCII follows the pointer as a
- * fading motion trail. When nobody has moved the pointer for a while, a soft
- * wave sweeps across the photo instead.
+ * How the trail stays smooth:
+ *  1. A spring-driven "follower" chases the pointer, so jerky mouse input turns
+ *     into a flowing curve.
+ *  2. The follower's recent path is drawn as a thick ribbon that tapers and
+ *     fades with age, into a small mask (one pixel per character cell).
+ *  3. The mask is blurred, so the ribbon has soft edges, and the ASCII thins
+ *     out towards those edges instead of stopping hard.
+ *
+ * When nobody has moved the pointer for a while, a virtual pointer sweeps a
+ * sine wave across the photo through the same pipeline.
  *
  * It must be rendered inside the element that holds the hero <img> (it reads
  * the image and size from there) and listens for pointer events on the closest
@@ -24,19 +30,14 @@ const CELL_W = 8;
 const CELL_H = 14;
 const FONT =
   '600 12px ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
-const FLICKER_COLOR = "rgb(170,205,255)";
 
-const COOL_MS = 650; // how fast the trail fades (time constant)
+const TRAIL_MS = 1300; // how long a point of the trail lives
 const IDLE_MS = 2200; // no pointer movement for this long starts the wave
-const WAVE_MS = 4200; // one sweep across the hero
-const WAVE_GAP_MS = 1400; // pause between sweeps
-const HEAT_MIN = 0.03;
+const SWEEP_MS = 3600; // one wave sweep across the hero
+const SWEEP_GAP_MS = 900; // pause between sweeps
+const MASK_MIN = 0.035;
 
-function hash(a: number, b: number, c: number) {
-  let x = Math.imul(a, 73856093) ^ Math.imul(b, 19349663) ^ Math.imul(c, 83492791);
-  x = Math.imul(x ^ (x >>> 13), 1274126177);
-  return ((x ^ (x >>> 16)) >>> 0) / 4294967295;
-}
+type Point = { x: number; y: number; t: number; brk: boolean };
 
 export function HeroAsciiLens() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -51,7 +52,9 @@ export function HeroAsciiLens() {
 
     const sampler = document.createElement("canvas");
     const sctx = sampler.getContext("2d", { willReadFrequently: true });
-    if (!sctx) return;
+    const maskCanvas = document.createElement("canvas");
+    const mctx = maskCanvas.getContext("2d", { willReadFrequently: true });
+    if (!sctx || !mctx) return;
 
     const reducedQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
     let reduced = reducedQuery.matches;
@@ -61,24 +64,32 @@ export function HeroAsciiLens() {
     let rows = 0;
     let chars = new Uint8Array(0);
     let colors: string[] = [];
-    let heat = new Float32Array(0);
+    let mask = new Float32Array(0);
+    let tmp = new Float32Array(0);
     let ready = false;
 
     let width = 0;
     let height = 0;
     let dpr = 1;
-    let brush = 70;
+    let brush = 110; // ribbon width at the head, in CSS px
 
-    // Pointer state
-    let lastX = -1;
-    let lastY = -1;
+    // Pointer, follower and trail
+    let targetX = 0;
+    let targetY = 0;
+    let fx = 0;
+    let fy = 0;
+    let vx = 0;
+    let vy = 0;
+    let hasTarget = false;
+    let jump = true; // next trail point starts a new ribbon
     let lastMove = performance.now();
-    let waveAmp = 0;
-    let waveStart = 0;
+    let sweepStart = -1;
+    const trail: Point[] = [];
 
     let onScreen = true;
     let raf = 0;
     let buildTimer = 0;
+    let wakeTimer = 0;
     let lastTime = 0;
     let disposed = false;
 
@@ -137,18 +148,21 @@ export function HeroAsciiLens() {
       for (let i = 0; i < count; i++) {
         const o = i * 4;
         const v = Math.pow(Math.min(1, lum[i] / white), 0.7);
-        chars[i] = v < 0.07 ? 0 : Math.max(1, Math.round(v * last));
+        chars[i] = Math.max(1, Math.round(v * last));
         // Keep the photo's hue, lift it so the glyphs read on the dark cells
         const peak = Math.max(data[o], data[o + 1], data[o + 2], 1);
-        const gain = (110 + 145 * v) / peak;
+        const gain = (120 + 135 * v) / peak;
         const r = Math.min(255, Math.round(data[o] * gain));
         const g = Math.min(255, Math.round(data[o + 1] * gain));
         const b = Math.min(255, Math.round(data[o + 2] * gain));
         colors[i] = `rgb(${r},${g},${b})`;
       }
-      heat = new Float32Array(count);
+      mask = new Float32Array(count);
+      tmp = new Float32Array(count);
+      maskCanvas.width = cols;
+      maskCanvas.height = rows;
 
-      brush = Math.min(95, Math.max(55, cw * 0.055));
+      brush = Math.min(190, Math.max(100, cw * 0.12));
       dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas!.width = Math.round(cw * dpr);
       canvas!.height = Math.round(ch * dpr);
@@ -159,47 +173,170 @@ export function HeroAsciiLens() {
       kick();
     }
 
-    // Add heat in a soft circle around (px, py)
-    function stamp(px: number, py: number, strength: number) {
-      const c0 = Math.max(0, Math.floor((px - brush) / CELL_W));
-      const c1 = Math.min(cols - 1, Math.floor((px + brush) / CELL_W));
-      const r0 = Math.max(0, Math.floor((py - brush) / CELL_H));
-      const r1 = Math.min(rows - 1, Math.floor((py + brush) / CELL_H));
-      for (let row = r0; row <= r1; row++) {
-        const cy = row * CELL_H + CELL_H / 2;
-        for (let col = c0; col <= c1; col++) {
-          const cx = col * CELL_W + CELL_W / 2;
-          const d = Math.hypot(cx - px, cy - py) / brush;
-          if (d >= 1) continue;
-          const add = strength * (1 - d * d);
-          const i = row * cols + col;
-          heat[i] = Math.min(1, heat[i] + add);
-        }
-      }
+    // Virtual pointer for the idle wave: a sine curve swept left to right
+    function sweepTarget(now: number) {
+      const period = SWEEP_MS + SWEEP_GAP_MS;
+      const elapsed = now - sweepStart;
+      const n = Math.floor(elapsed / period);
+      const t = (elapsed % period) / SWEEP_MS;
+      if (t > 1) return null; // resting between sweeps
+      const pad = brush;
+      const x = -pad + t * (width + pad * 2);
+      const mid = height * (n % 2 === 0 ? 0.42 : 0.55);
+      const amp = height * 0.16;
+      const y = mid + Math.sin(t * Math.PI * 2.4 + n * 1.7) * amp;
+      return { x, y, first: t < 0.02 };
     }
 
-    // Paint along the segment so fast moves leave a continuous trail
-    function paint(x: number, y: number) {
-      if (lastX < 0) {
-        stamp(x, y, 0.6);
+    function step(now: number, dt: number) {
+      const idle = !reduced && now - lastMove > IDLE_MS;
+      let tracking = hasTarget;
+
+      if (idle) {
+        if (sweepStart < 0) sweepStart = now;
+        const s = sweepTarget(now);
+        if (s) {
+          if (s.first) {
+            fx = s.x;
+            fy = s.y;
+            vx = vy = 0;
+            jump = true;
+          }
+          targetX = s.x;
+          targetY = s.y;
+          tracking = true;
+          hasTarget = false;
+        } else {
+          tracking = false;
+          jump = true;
+        }
       } else {
-        const dist = Math.hypot(x - lastX, y - lastY);
-        const steps = Math.max(1, Math.ceil(dist / (brush * 0.35)));
-        for (let s = 1; s <= steps; s++) {
-          const t = s / steps;
-          stamp(lastX + (x - lastX) * t, lastY + (y - lastY) * t, 0.45);
+        sweepStart = -1;
+      }
+
+      // Spring follower: turns jerky input into a smooth curve
+      if (tracking) {
+        if (reduced) {
+          fx = targetX;
+          fy = targetY;
+        } else {
+          const k = dt / 16.67;
+          const stiffness = 0.085;
+          const damping = Math.pow(0.74, k);
+          vx = (vx + (targetX - fx) * stiffness * k) * damping;
+          vy = (vy + (targetY - fy) * stiffness * k) * damping;
+          fx += vx * k;
+          fy += vy * k;
+        }
+
+        const lastPt = trail[trail.length - 1];
+        if (jump || !lastPt || Math.hypot(fx - lastPt.x, fy - lastPt.y) > 2) {
+          trail.push({ x: fx, y: fy, t: now, brk: jump });
+          jump = false;
         }
       }
-      lastX = x;
-      lastY = y;
+
+      while (trail.length && now - trail[0].t > TRAIL_MS) trail.shift();
+      if (trail.length) trail[0].brk = true;
+
+      const moving = tracking && Math.hypot(vx, vy) > 0.05;
+      return trail.length > 0 || moving || idle;
     }
 
-    // Idle wave: a soft diagonal band with a wobbly front, sweeping left to right
-    function waveAt(cx: number, cy: number, front: number) {
-      const along = cx * 0.86 + cy * 0.5;
-      const wobble = Math.sin(cy / 55 + front / 140) * 38 + Math.sin(cx / 90) * 18;
-      const d = (along + wobble - front) / 90;
-      return Math.exp(-d * d);
+    function buildMask(now: number) {
+      const m = mctx!;
+      m.setTransform(1, 0, 0, 1, 0, 0);
+      m.globalCompositeOperation = "source-over";
+      m.fillStyle = "#000";
+      m.fillRect(0, 0, cols, rows);
+      if (trail.length === 0) {
+        mask.fill(0);
+        return;
+      }
+
+      // Draw in hero coordinates, scaled down to one pixel per cell
+      m.setTransform(1 / CELL_W, 0, 0, 1 / CELL_H, 0, 0);
+      m.globalCompositeOperation = "lighten";
+      m.lineCap = "round";
+      m.lineJoin = "round";
+      for (let i = 0; i < trail.length; i++) {
+        const p = trail[i];
+        const life = 1 - (now - p.t) / TRAIL_MS;
+        if (life <= 0) continue;
+        const eased = life * life * (3 - 2 * life);
+        const w = brush * (0.35 + 0.65 * Math.sqrt(life));
+        const g = Math.round(255 * eased);
+        m.strokeStyle = m.fillStyle = `rgb(${g},${g},${g})`;
+        if (p.brk || i === 0) {
+          m.beginPath();
+          m.arc(p.x, p.y, w / 2, 0, Math.PI * 2);
+          m.fill();
+        } else {
+          const q = trail[i - 1];
+          m.lineWidth = w;
+          m.beginPath();
+          m.moveTo(q.x, q.y);
+          m.lineTo(p.x, p.y);
+          m.stroke();
+        }
+      }
+
+      const data = m.getImageData(0, 0, cols, rows).data;
+      for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4] / 255;
+
+      // Two passes of a small separable blur for soft, even edges
+      for (let pass = 0; pass < 2; pass++) {
+        for (let r = 0; r < rows; r++) {
+          const o = r * cols;
+          for (let c = 0; c < cols; c++) {
+            const a = mask[o + Math.max(0, c - 1)];
+            const b = mask[o + c];
+            const d = mask[o + Math.min(cols - 1, c + 1)];
+            tmp[o + c] = (a + b * 2 + d) / 4;
+          }
+        }
+        for (let r = 0; r < rows; r++) {
+          const up = Math.max(0, r - 1) * cols;
+          const o = r * cols;
+          const dn = Math.min(rows - 1, r + 1) * cols;
+          for (let c = 0; c < cols; c++) {
+            mask[o + c] = (tmp[up + c] + tmp[o + c] * 2 + tmp[dn + c]) / 4;
+          }
+        }
+      }
+    }
+
+    function draw() {
+      const c = ctx!;
+      c.setTransform(dpr, 0, 0, dpr, 0, 0);
+      c.clearRect(0, 0, width, height);
+      if (trail.length === 0) return;
+      c.font = FONT;
+      c.textAlign = "center";
+      c.textBaseline = "middle";
+
+      for (let row = 0; row < rows; row++) {
+        const y0 = row * CELL_H;
+        for (let col = 0; col < cols; col++) {
+          const i = row * cols + col;
+          const m = mask[i];
+          if (m < MASK_MIN) continue;
+          const a = Math.min(1, m * 1.25);
+          const x0 = col * CELL_W;
+
+          c.globalAlpha = a * 0.88;
+          c.fillStyle = "rgb(4,7,12)";
+          c.fillRect(x0, y0, CELL_W, CELL_H);
+
+          // Glyphs thin out towards the soft edge of the ribbon
+          const k = Math.round(chars[i] * Math.min(1, 0.25 + m));
+          if (k === 0) continue;
+          c.globalAlpha = Math.min(1, a * 1.1);
+          c.fillStyle = colors[i];
+          c.fillText(RAMP[k], x0 + CELL_W / 2, y0 + CELL_H / 2);
+        }
+      }
+      c.globalAlpha = 1;
     }
 
     function frame(now: number) {
@@ -208,91 +345,25 @@ export function HeroAsciiLens() {
         lastTime = 0;
         return;
       }
-      const dt = lastTime ? Math.min(64, now - lastTime) : 16;
+      const dt = lastTime ? Math.min(48, now - lastTime) : 16.67;
       lastTime = now;
 
-      // Cool the trail
-      const cool = Math.exp(-dt / COOL_MS);
-      let hot = false;
-      for (let i = 0; i < heat.length; i++) {
-        if (heat[i] > 0) {
-          const h = heat[i] * cool;
-          heat[i] = h < HEAT_MIN ? 0 : h;
-          if (h >= HEAT_MIN) hot = true;
-        }
-      }
+      const active = step(now, dt);
+      buildMask(now);
+      draw();
 
-      // Fade the idle wave in and out
-      const idle = !reduced && now - lastMove > IDLE_MS;
-      if (idle && waveAmp === 0) waveStart = now;
-      waveAmp += ((idle ? 1 : 0) - waveAmp) * (1 - Math.exp(-dt / 400));
-      if (!idle && waveAmp < 0.01) waveAmp = 0;
-
-      let front = -1e9;
-      if (waveAmp > 0) {
-        const span = width * 0.86 + height * 0.5;
-        const period = WAVE_MS + WAVE_GAP_MS;
-        const t = ((now - waveStart) % period) / WAVE_MS;
-        front = -200 + t * (span + 400);
-      }
-
-      draw(now, front);
-
-      if (hot || waveAmp > 0) {
+      if (active) {
         raf = requestAnimationFrame(frame);
       } else {
         lastTime = 0;
         // Wake up again in time for the idle wave
-        if (!reduced) window.setTimeout(kick, Math.max(50, IDLE_MS - (now - lastMove) + 20));
-      }
-    }
-
-    function draw(now: number, front: number) {
-      const c = ctx!;
-      c.setTransform(dpr, 0, 0, dpr, 0, 0);
-      c.clearRect(0, 0, width, height);
-      c.font = FONT;
-      c.textAlign = "center";
-      c.textBaseline = "middle";
-
-      const bucket = reduced ? 0 : 1 + Math.floor(now / 110);
-      const waveOn = waveAmp > 0;
-
-      for (let row = 0; row < rows; row++) {
-        const cy = row * CELL_H + CELL_H / 2;
-        for (let col = 0; col < cols; col++) {
-          const i = row * cols + col;
-          let h = heat[i];
-          if (waveOn) {
-            const cx = col * CELL_W + CELL_W / 2;
-            const w = waveAt(cx, cy, front) * waveAmp * 0.85;
-            if (w > h) h = w;
-          }
-          if (h < HEAT_MIN) continue;
-
-          // Ease so the trail has a solid core and a soft tail
-          const a = h * h * (3 - 2 * h);
-          const x0 = col * CELL_W;
-          const y0 = row * CELL_H;
-
-          c.globalAlpha = a * 0.92;
-          c.fillStyle = "rgb(4,7,12)";
-          c.fillRect(x0, y0, CELL_W, CELL_H);
-
-          let k = chars[i];
-          let color = colors[i];
-          // At the edge of the trail the "data" is still resolving: glyphs flicker
-          if (bucket && h < 0.55 && hash(col, row, bucket) < (0.55 - h) * 0.6) {
-            k = 1 + Math.floor(hash(col, row, bucket + 7) * (RAMP.length - 1));
-            color = FLICKER_COLOR;
-          }
-          if (k === 0) continue;
-          c.globalAlpha = Math.min(1, a * 1.15);
-          c.fillStyle = color;
-          c.fillText(RAMP[k], x0 + CELL_W / 2, y0 + CELL_H / 2);
+        if (!reduced && !wakeTimer) {
+          wakeTimer = window.setTimeout(() => {
+            wakeTimer = 0;
+            kick();
+          }, Math.max(50, IDLE_MS - (now - lastMove) + 20));
         }
       }
-      c.globalAlpha = 1;
     }
 
     function kick() {
@@ -304,14 +375,23 @@ export function HeroAsciiLens() {
       const rect = host!.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+      if (!hasTarget) {
+        // Entering (or taking over from the wave): start a fresh ribbon here
+        fx = x;
+        fy = y;
+        vx = vy = 0;
+        jump = true;
+      }
+      targetX = x;
+      targetY = y;
+      hasTarget = true;
       lastMove = performance.now();
-      paint(x, y);
       kick();
     }
 
     function onLeave() {
-      lastX = -1;
-      lastY = -1;
+      hasTarget = false;
+      jump = true;
     }
 
     function onVisibility() {
@@ -360,6 +440,7 @@ export function HeroAsciiLens() {
       disposed = true;
       if (raf) cancelAnimationFrame(raf);
       if (buildTimer) window.clearTimeout(buildTimer);
+      if (wakeTimer) window.clearTimeout(wakeTimer);
       resize.disconnect();
       visible.disconnect();
       img.removeEventListener("load", schedule);
